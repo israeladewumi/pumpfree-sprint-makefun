@@ -326,53 +326,69 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return fresh;
   }
 
-  // Signed SOL flow over the trailing span, newest print first so
-  // the floating-point sum is reproducible run to run.
-  function trailingFlow(rec: CoinRec, nowSlot: number, span: number): number {
-    let total = 0;
-    for (let i = rec.prints.length - 1; i >= 0; i--) {
-      const p = rec.prints[i]!;
-      if (p.slot <= nowSlot - span) break;
-      total += p.buy ? p.sol : -p.sol;
+  // Net signed flow across the last `span` slots. The walk runs
+  // from the newest print backwards and stops at the span edge,
+  // which fixes the summation order so repeated runs agree to
+  // the last bit.
+  function netFlowOver(rec: CoinRec, nowSlot: number, span: number): number {
+    const cutoff = nowSlot - span;
+    let acc = 0;
+    let idx = rec.prints.length - 1;
+    while (idx >= 0) {
+      const print = rec.prints[idx]!;
+      if (print.slot <= cutoff) break;
+      acc += print.buy ? print.sol : -print.sol;
+      idx -= 1;
     }
-    return total;
+    return acc;
   }
 
-  function distinctBuyers(rec: CoinRec, nowSlot: number, span: number): number {
-    const wallets = new Set<string>();
-    for (let i = rec.prints.length - 1; i >= 0; i--) {
-      const p = rec.prints[i]!;
-      if (p.slot <= nowSlot - span) break;
-      if (p.buy) wallets.add(p.wallet);
+  // How many distinct wallets bought inside the span: breadth of
+  // demand, not just its size.
+  function buyerBreadth(rec: CoinRec, nowSlot: number, span: number): number {
+    const cutoff = nowSlot - span;
+    const seen = new Set<string>();
+    for (let idx = rec.prints.length - 1; idx >= 0; idx--) {
+      const print = rec.prints[idx]!;
+      if (print.slot <= cutoff) break;
+      if (print.buy) seen.add(print.wallet);
     }
-    return wallets.size;
+    return seen.size;
   }
 
-  // Price move across the span, anchored on the last print at or
-  // before the span edge (else the first print inside it).
-  function windowMove(rec: CoinRec, nowSlot: number, span: number): number {
+  // Return across the span: the latest in-span price against
+  // the last price at or before the edge, or the first in-span
+  // price when nothing older exists. Zero when there is no
+  // usable anchor.
+  function spanReturn(rec: CoinRec, nowSlot: number, span: number): number {
     const edge = nowSlot - span;
-    let anchor = -1;
-    let latest = 0;
-    for (const p of rec.prints) {
-      if (p.slot <= edge) { anchor = p.px; continue; }
-      if (anchor < 0) anchor = p.px;
-      latest = p.px;
+    let anchorPx = -1;
+    let latestPx = 0;
+    for (const print of rec.prints) {
+      if (print.slot <= edge) {
+        anchorPx = print.px;
+      } else {
+        if (anchorPx < 0) anchorPx = print.px;
+        latestPx = print.px;
+      }
     }
-    return anchor > 0 ? latest / anchor - 1 : 0;
+    if (anchorPx <= 0) return 0;
+    return latestPx / anchorPx - 1;
   }
 
-  function holderCount(rec: CoinRec): number {
-    let n = 0;
-    for (const net of rec.walletNetSol.values()) if (net > 0.001) n += 1;
-    return n;
+  // Wallets still net long more than dust.
+  function liveHolders(rec: CoinRec): number {
+    let count = 0;
+    for (const net of rec.walletNetSol.values()) {
+      if (net > 0.001) count += 1;
+    }
+    return count;
   }
 
-  // Tape heat: among launches aged 200-2000 slots, the share that
-  // ever traded at 1.5x launch price. Below 5% the tape is cold
-  // and entries stand down; below 10% they halve.
-  function heatScale(base: number, nowSlot: number): number {
-    if (base <= 0) return base;
+  // Tape-heat sampler: of the launches now aged 200-2000
+  // slots, how many ever printed at 1.5x their launch price.
+  // Both heat consumers below read the same sample.
+  function sampleTapeHeat(nowSlot: number): { sampled: number; hot: number } {
     let sampled = 0;
     let hot = 0;
     for (const rec of coins.values()) {
@@ -382,6 +398,16 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       sampled += 1;
       if (rec.peakPx / rec.launchPx >= 1.5) hot += 1;
     }
+    return { sampled, hot };
+  }
+
+  // A cold tape (under 5% of sampled launches ran) stands
+  // entries down through coldHeatScale; a lukewarm one (under
+  // 10%) scales them by warmHeatScale. Fewer than 20 samples
+  // is no evidence either way, so the base scale stands.
+  function heatScale(base: number, nowSlot: number): number {
+    if (base <= 0) return base;
+    const { sampled, hot } = sampleTapeHeat(nowSlot);
     if (sampled < 20) return base;
     const heat = hot / sampled;
     if (heat < 0.05) return base * cfg.coldHeatScale;
@@ -389,17 +415,11 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return base;
   }
 
+  // Optional hot-tape stake-goal multiplier: only once at
+  // least 10% of a properly sized sample has run.
   function heatGoalMult(nowSlot: number): number {
     if (cfg.heatBoost <= 1) return 1;
-    let sampled = 0;
-    let hot = 0;
-    for (const rec of coins.values()) {
-      if (rec.bornSlot === null || rec.launchPx <= 0) continue;
-      const age = nowSlot - rec.bornSlot;
-      if (age < 200 || age > 2000) continue;
-      sampled += 1;
-      if (rec.peakPx / rec.launchPx >= 1.5) hot += 1;
-    }
+    const { sampled, hot } = sampleTapeHeat(nowSlot);
     if (sampled < 20) return 1;
     return hot / sampled >= 0.1 ? cfg.heatBoost : 1;
   }
