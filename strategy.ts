@@ -533,20 +533,31 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       }
 
       // ---- exits and the profit ladder ----
+      // Every open trade is re-marked on liquidation value each
+      // batch. Hard exits (stop, post-rung give-back, the
+      // end-of-window flat close, the age cap) always apply;
+      // the softer cuts (trail, flow fade, creator dump) pause
+      // while a curve sits in the completion-hold zone near
+      // graduation.
       for (const [mint, trade] of trades) {
         const held = state.positions.get(mint);
         const curve = state.curves.get(mint);
         if (held === undefined) {
+          // No position left: either the exit filled (book the
+          // exit slot so the re-entry cooldown runs from here)
+          // or the entry never filled at all (hand the attempt
+          // back; it was never really spent).
           if (!pendingMints.has(mint)) {
             trades.delete(mint);
             const rec = coinFor(mint);
             if (trade.confirmed) rec.lastExitSlot = now;
-            else rec.attempts -= 1; // entry never filled: not an attempt
+            else rec.attempts -= 1;
           }
           continue;
         }
         trade.confirmed = true;
         if (curve === undefined || curve.complete) continue;
+
         const value = liquidationSol(state, mint, batch);
         const cost = Number(held.cost_lamports) / LAMPORTS_PER_SOL;
         if (value > trade.peakValueSol) trade.peakValueSol = value;
@@ -554,43 +565,53 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         const gain = cost > 0 ? value / cost - 1 : 0;
         const rec = coinFor(mint);
 
-        let close = trade.closing;
-        if (!close && gain <= -cfg.stopLossFrac) close = true;
-        if (!close && trade.rung1Done && gain < 0) close = true;
-        const rqNow = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
-        const completionHold = cfg.completionHoldRq > 0 && rqNow >= cfg.completionHoldRq;
-        // Trail, tightened when the last 10 slots went parabolic.
-        const vel10 = windowMove(rec, now, 10);
-        const trailFrac = cfg.velocityTrail > 0 && vel10 > 0.25
+        const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        const nearGraduation = cfg.completionHoldRq > 0 && reserveSol >= cfg.completionHoldRq;
+
+        // A parabolic last-10-slots burst optionally tightens
+        // the trail, so a vertical spike gets banked instead
+        // of ridden back down.
+        const burst = spanReturn(rec, now, 10);
+        const trailWidth = cfg.velocityTrail > 0 && burst > 0.25
           ? cfg.trailFrac * (1 - cfg.velocityTrail)
           : cfg.trailFrac;
-        const trailArmed = trade.peakValueSol >= cost * (1 + cfg.trailArmGain);
-        if (!close && !completionHold && trailArmed && value < trade.peakValueSol * (1 - trailFrac)) close = true;
-        if (!close && !completionHold && trailingFlow(rec, now, 10) < -cfg.fadeFlow10Sol && gain < cfg.fadeGainCeil) close = true;
-        if (!close && !completionHold && dumpedNow.has(mint) && gain < cfg.fadeGainCeil) close = true;
-        if (!close && endFlatExit && gain < 0.1) close = true;
-        // Gainers earn the long leash; flat trades the short one.
-        let holdLimit = gain >= cfg.extendAtGain ? cfg.maxHoldSlotsExtended : cfg.maxHoldSlots;
-        if (cfg.flatHoldSlots > 0 && gain < cfg.flatGainCeil) holdLimit = Math.min(holdLimit, cfg.flatHoldSlots);
-        if (!close && now - trade.entrySlot > holdLimit) close = true;
+        const trailLive = trade.peakValueSol >= cost * (1 + cfg.trailArmGain);
+        const trailHit = trailLive && value < trade.peakValueSol * (1 - trailWidth);
+        const flowFaded = netFlowOver(rec, now, 10) < -cfg.fadeFlow10Sol && gain < cfg.fadeGainCeil;
+        const creatorExited = dumpedNow.has(mint) && gain < cfg.fadeGainCeil;
+        const softCut = !nearGraduation && (trailHit || flowFaded || creatorExited);
 
-        if (close) {
+        const stoppedOut = gain <= -cfg.stopLossFrac;
+        const rungGivenBack = trade.rung1Done && gain < 0;
+        const endWindowFlat = endFlatExit && gain < 0.1;
+
+        // Trades in profit earn the long leash; flat ones are
+        // cut on the short clock, or the tighter flat cap
+        // when one is configured.
+        let holdLimit = gain >= cfg.extendAtGain ? cfg.maxHoldSlotsExtended : cfg.maxHoldSlots;
+        if (cfg.flatHoldSlots > 0 && gain < cfg.flatGainCeil) {
+          holdLimit = Math.min(holdLimit, cfg.flatHoldSlots);
+        }
+        const agedOut = now - trade.entrySlot > holdLimit;
+
+        const shouldClose = trade.closing || stoppedOut || rungGivenBack || softCut || endWindowFlat || agedOut;
+        if (shouldClose) {
           trade.closing = true;
           sellShare(mint, 1);
           continue;
         }
-        if (!trade.rung2Done && trade.rung1Done && gain >= cfg.rung2Gain) {
+
+        // Profit ladder, highest rung first; only one rung can
+        // fire per batch. Banking rung 1 marks the coin as a
+        // proven runner for any later second leg.
+        if (trade.rung1Done && !trade.rung2Done && gain >= cfg.rung2Gain) {
           if (sellShare(mint, cfg.rung2Share)) trade.rung2Done = true;
-          continue;
-        }
-        if (!trade.rung1Done && gain >= cfg.rung1Gain) {
+        } else if (!trade.rung1Done && gain >= cfg.rung1Gain) {
           if (sellShare(mint, cfg.rung1Share)) {
             trade.rung1Done = true;
             rec.bankedRunner = true;
           }
-          continue;
-        }
-        if (cfg.rung0Gain > 0 && !trade.rung0Done && !trade.rung1Done && gain >= cfg.rung0Gain) {
+        } else if (cfg.rung0Gain > 0 && !trade.rung0Done && !trade.rung1Done && gain >= cfg.rung0Gain) {
           if (sellShare(mint, cfg.rung0Share)) trade.rung0Done = true;
         }
       }
