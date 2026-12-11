@@ -53,6 +53,33 @@
 // file reads nothing but the batch stream: flow sums accumulate
 // newest print first, candidates sort by score then mint, and
 // every map iterates in insertion order.
+//
+// What this revision changed, and what it refused to change
+// (gate record: pumpfree-gate-0505-dec11.md, 11 Dec 2026). The
+// brief was aggression: the previous sprint's leaders ran far
+// higher turnover and sizing than this shape. Roughly 110
+// challenger variants were swept on the multi-window protocol
+// (4x6h walk-forward, 8x3h held-out slices, fresh 2h-offset
+// windows, alternate failed-transaction keys). Scaling stake
+// goals to 3.5-7 SOL, wider stops, earlier or later profit
+// rungs, broader entry screens, a marginal-coin tier, second
+// legs, and two new turnover lanes (dip scalps on deep curves,
+// momentum continuation on proven movers) all lost on dev or
+// held-out windows — the momentum lane catastrophically
+// (WF -1.148): buying proven movers at their peaks is exit
+// liquidity, not edge. The 1%-of-reserve per-batch buy cap,
+// not the tranche size, is what paces accumulation, so bigger
+// tranches are inert. The one family that passed the swap
+// gate on every leg was fill discipline: entry slippage
+// 500 -> 350 bps, top-up slippage 300 -> 250 bps, trail
+// 9% -> 7.5%. Refusing buys that would fill far through the
+// decision price — the same logic that tightened sell
+// slippage in an earlier revision — lifts WF +0.587 -> +0.603
+// (4/4 windows), held-out pooled +2.307 -> +2.368, fresh
+// held-out +0.268 -> +0.282, and improves the worst fresh
+// window from -0.126 to -0.087. The margin is small and
+// honest: this bot still wins by capturing the occasional
+// runner cleanly, not by out-trading the field.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
@@ -165,11 +192,11 @@ export const DEFAULT_PARAMS: Params = {
   boostMultiple: 1.8,
   maxExposureSol: 8.5,
   minBuySol: 0.03,
-  entrySlippageBps: 500,
-  topUpSlippageBps: 300,
+  entrySlippageBps: 350,
+  topUpSlippageBps: 250,
   stopLossFrac: 0.12,
   trailArmGain: 0.1,
-  trailFrac: 0.09,
+  trailFrac: 0.075,
   velocityTrail: 0,
   rung1Gain: 0.5,
   rung1Share: 1.0,
