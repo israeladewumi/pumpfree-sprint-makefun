@@ -632,47 +632,62 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       // ---- entry screens ----
       interface Candidate { mint: Pubkey; score: number; flow10: number; trancheSol: number; secondLeg: boolean; tier2: boolean }
 
-      // The strict screen. Every exclusion here earns its place:
-      // bundled launches (many buyers in the creation slot), a
-      // creator who bought almost nothing or far too much, a
-      // first outside buy too small to be real demand, one big
-      // early sell, too few holders, a curve already run up ten
-      // fold, or inflow that has already stalled. What survives
-      // is a young launch with broad, continuing demand — the
-      // only kind this bot pays fees to touch.
+      // The strict entry screen, in three passes. Availability
+      // first: a live curve, nothing already working this mint,
+      // a known birth slot, no creator dump. Then launch
+      // quality: age inside the entry window, attempts and
+      // cooldown respected, reserve in band, no ten-fold run-up
+      // already gone, no bundled creation slot, no outsized
+      // early sell, a creator buy that is neither dust nor a
+      // whale, a first outside buy big enough to be real
+      // demand, enough prints and holders. Then live demand:
+      // the newest print is a buy, 10-slot net flow clears its
+      // floor, price is rising across the span, and enough
+      // distinct buyers showed up in 30 slots. Only a young
+      // launch with broad, continuing demand survives all
+      // three — the only kind this bot pays fees to touch.
       function screen(mint: Pubkey): Candidate | null {
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) return null;
         if (pendingMints.has(mint) || probes.has(mint) || trades.has(mint)) return null;
         const rec = coins.get(mint)!;
         if (rec.bornSlot === null || rec.creatorDumped) return null;
-        const age = now - rec.bornSlot;
-        // A banked runner may be re-entered once, later than the
-        // launch window, at reduced size, after a real retrace
-        // with inflow resumed (secondLeg, off unless enabled).
+
+        const ageSlots = now - rec.bornSlot;
+        // A coin that already banked a runner may be re-entered
+        // once as a second leg: a wider age window and reserve
+        // cap, reduced size, and only after a genuine retrace
+        // from the peak (secondLeg stays off unless enabled).
         const secondLeg = cfg.secondLeg > 0 && rec.bankedRunner && rec.attempts >= 1;
         const ageCap = secondLeg ? cfg.maxEntryAgeSlots * 12 : cfg.maxEntryAgeSlots;
-        if (age < 2 || age > ageCap) return null;
+        if (ageSlots < 2 || ageSlots > ageCap) return null;
         if (rec.attempts >= cfg.maxAttemptsPerCoin + (secondLeg ? 1 : 0)) return null;
         if (now - rec.lastExitSlot < cfg.reentryCooldownSlots) return null;
-        const rq = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
-        const rqCap = secondLeg ? cfg.maxRealQuoteSol * 4 : cfg.maxRealQuoteSol;
-        if (rq < cfg.minRealQuoteSol || rq > rqCap) return null;
-        const px = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        if (!secondLeg && rec.launchPx > 0 && px / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
-        if (secondLeg && rec.peakPx > 0 && px > rec.peakPx * cfg.secondLegRetrace) return null;
+
+        const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        const reserveCap = secondLeg ? cfg.maxRealQuoteSol * 4 : cfg.maxRealQuoteSol;
+        if (reserveSol < cfg.minRealQuoteSol || reserveSol > reserveCap) return null;
+        const spotPx = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+        if (!secondLeg && rec.launchPx > 0 && spotPx / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
+        if (secondLeg && rec.peakPx > 0 && spotPx > rec.peakPx * cfg.secondLegRetrace) return null;
+
         if (rec.createSlotBuyers.size > cfg.maxCreateSlotBuyers) return null;
         if (rec.biggestSellSol > cfg.maxSingleSellSol && !secondLeg) return null;
         if (rec.creatorBuySol < cfg.minCreatorBuySol || rec.creatorBuySol > cfg.maxCreatorBuySol) return null;
         if (rec.firstOutsideBuySol < cfg.minFirstOutsideBuySol) return null;
         if (rec.prints.length < cfg.minPrints) return null;
-        if (holderCount(rec) < cfg.minHolders) return null;
+        if (liveHolders(rec) < cfg.minHolders) return null;
+
         const newest = rec.prints[rec.prints.length - 1];
         if (newest === undefined || !newest.buy) return null;
-        const flow10 = trailingFlow(rec, now, 10);
+        const flow10 = netFlowOver(rec, now, 10);
         if (flow10 < cfg.minNetFlow10Sol) return null;
-        if (windowMove(rec, now, 10) <= 0) return null;
-        if (distinctBuyers(rec, now, 30) < cfg.minBuyers30) return null;
+        if (spanReturn(rec, now, 10) <= 0) return null;
+        if (buyerBreadth(rec, now, 30) < cfg.minBuyers30) return null;
+
+        // First-tranche sizing: strong inflow earns the larger
+        // tranche; optional score sizing scales it smoothly
+        // with flow inside a fixed clamp; second legs shrink.
         let tranche = flow10 >= cfg.strongFlow10Sol ? cfg.strongTrancheSol : cfg.firstTrancheSol;
         if (cfg.scoreSizing > 0) {
           const k = Math.min(1.8, Math.max(0.6, 0.6 + cfg.scoreSizing * flow10));
@@ -682,9 +697,14 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         return { mint, score: flow10, flow10, trancheSol: tranche, secondLeg, tier2: false };
       }
 
-      // Marginal tier (off by default): passes the hard flow and
-      // breadth checks but fails a soft launch screen. Tiny
-      // tranche, harder confirmation bar before any scaling.
+      // Marginal tier (off by default): the hard live-demand
+      // checks stay at full strength, but the soft launch
+      // screens loosen — a slightly older window, a wider
+      // reserve band, more creation-slot buyers tolerated, a
+      // bigger early sell forgiven. The price of admission is
+      // a tiny tranche, a score penalty that keeps these
+      // behind every strict-screen candidate, and a harder
+      // confirmation bar before any scaling.
       function screenTier2(mint: Pubkey): Candidate | null {
         if (cfg.tier2 <= 0) return null;
         const curve = state.curves.get(mint);
@@ -692,26 +712,30 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         if (pendingMints.has(mint) || probes.has(mint) || trades.has(mint)) return null;
         const rec = coins.get(mint)!;
         if (rec.bornSlot === null || rec.creatorDumped) return null;
-        const age = now - rec.bornSlot;
-        if (age < 2 || age > cfg.maxEntryAgeSlots + 30) return null;
+
+        const ageSlots = now - rec.bornSlot;
+        if (ageSlots < 2 || ageSlots > cfg.maxEntryAgeSlots + 30) return null;
         if (rec.attempts >= cfg.maxAttemptsPerCoin) return null;
         if (now - rec.lastExitSlot < cfg.reentryCooldownSlots) return null;
-        const rq = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
-        if (rq < cfg.minRealQuoteSol || rq > cfg.maxRealQuoteSol + 6) return null;
-        const px = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        if (rec.launchPx > 0 && px / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
+
+        const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        if (reserveSol < cfg.minRealQuoteSol || reserveSol > cfg.maxRealQuoteSol + 6) return null;
+        const spotPx = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+        if (rec.launchPx > 0 && spotPx / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
+
         if (rec.createSlotBuyers.size > 8) return null;
         if (rec.biggestSellSol > 1.0) return null;
         if (rec.creatorBuySol > 6) return null;
         if (rec.firstOutsideBuySol < 0.1) return null;
         if (rec.prints.length < cfg.minPrints) return null;
-        if (holderCount(rec) < cfg.minHolders) return null;
+        if (liveHolders(rec) < cfg.minHolders) return null;
+
         const newest = rec.prints[rec.prints.length - 1];
         if (newest === undefined || !newest.buy) return null;
-        const flow10 = trailingFlow(rec, now, 10);
+        const flow10 = netFlowOver(rec, now, 10);
         if (flow10 < cfg.minNetFlow10Sol) return null;
-        if (windowMove(rec, now, 10) <= 0) return null;
-        if (distinctBuyers(rec, now, 30) < cfg.minBuyers30) return null;
+        if (spanReturn(rec, now, 10) <= 0) return null;
+        if (buyerBreadth(rec, now, 30) < cfg.minBuyers30) return null;
         return { mint, score: flow10 - 100, flow10, trancheSol: cfg.tier2TrancheSol, secondLeg: false, tier2: true };
       }
 
