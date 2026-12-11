@@ -294,13 +294,14 @@ interface Trade {
   tier2: boolean;
 }
 
-// Total stake a trade may accumulate toward: the base goal, raised
-// once the trade is well in profit, cut for second legs, then
-// scaled by the equity/heat governor and any hot-tape multiplier.
+// How much stake a trade may accumulate toward in total: the
+// base goal, stepped up once the trade is well ahead, cut
+// back for second legs, then scaled by the equity/heat
+// governor and any hot-tape multiplier.
 function stakeGoal(cfg: Params, gain: number, scale: number, secondLeg: boolean, heatMult = 1): number {
-  let goal = gain >= cfg.boostAtGain ? cfg.stakeGoalSol * cfg.boostMultiple : cfg.stakeGoalSol;
-  if (secondLeg) goal *= cfg.secondLegSizeFrac;
-  return goal * scale * heatMult;
+  const base = gain >= cfg.boostAtGain ? cfg.stakeGoalSol * cfg.boostMultiple : cfg.stakeGoalSol;
+  const legAdjusted = secondLeg ? base * cfg.secondLegSizeFrac : base;
+  return legAdjusted * scale * heatMult;
 }
 
 export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
@@ -424,20 +425,21 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return hot / sampled >= 0.1 ? cfg.heatBoost : 1;
   }
 
-  // What the whole position would net if sold into this batch's
-  // marks: constant-product output against virtual reserves,
-  // capped at the real reserve, less curve and transaction fees.
-  // Gains are measured on this, never on spot price, so a thin
-  // curve cannot flatter a position it could not actually pay for.
+  // Liquidation value of the full position against this
+  // batch's marks: constant-product output on the virtual
+  // reserves, never more than the real reserve actually
+  // holds, less the curve fee and one transaction fee. Every
+  // gain figure in this file keys off this number rather
+  // than spot price, so a thin curve cannot flatter a
+  // position it could not really pay out.
   function liquidationSol(state: BotState, mint: Pubkey, batch: Batch): number {
     const held = state.positions.get(mint);
     const curve = state.curves.get(mint);
     if (held === undefined || curve === undefined) return 0;
-    let mark: Batch['marks'][number] | undefined;
-    for (const m of batch.marks) if (m.mint === mint) { mark = m; break; }
-    const vQuote = mark ? Number(mark.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
-    const vToken = mark ? Number(mark.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-    const rQuote = mark ? Number(mark.real_quote_reserves) : Number(curve.real_quote_reserves);
+    const mark = batch.marks.find((m) => m.mint === mint);
+    const vQuote = Number(mark ? mark.virtual_quote_reserves : curve.virtual_quote_reserves);
+    const vToken = Number(mark ? mark.virtual_token_reserves : curve.virtual_token_reserves);
+    const rQuote = Number(mark ? mark.real_quote_reserves : curve.real_quote_reserves);
     const tokens = Number(held.token_amount);
     let gross = (tokens * vQuote) / (vToken + tokens);
     if (gross > rQuote) gross = rQuote;
@@ -793,29 +795,43 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           if (held === undefined || curve === undefined || curve.complete) continue;
           const cost = Number(held.cost_lamports) / LAMPORTS_PER_SOL;
           const gain = cost > 0 ? trade.markValueSol / cost - 1 : 0;
-          const flow10 = trailingFlow(coinFor(mint), now, 10);
+          const recentFlow = netFlowOver(coinFor(mint), now, 10);
           const goal = stakeGoal(cfg, gain, scale, trade.secondLeg, heatGoalMult(now));
 
+          // Add sizing, in order: the first confirmation step
+          // fires when gain clears its bar (marginal-tier
+          // trades face the harder bar); after that, the
+          // second step needs the higher bar; outside those
+          // steps the trade simply accumulates toward its goal
+          // while gain and inflow stay healthy.
+          const firstBar = trade.tier2 ? cfg.tier2ConfirmGain : cfg.confirm1Gain;
           let desired = 0;
-          const confirm1 = trade.tier2 ? cfg.tier2ConfirmGain : cfg.confirm1Gain;
-          if (trade.addRung === 0 && gain >= confirm1) desired = cfg.confirm1Sol;
-          else if (trade.addRung >= 1 && gain >= cfg.confirm2Gain) desired = cfg.confirm2Sol;
-          const accumGainFloor = trade.tier2 ? cfg.tier2ConfirmGain : cfg.accumMinGain;
-          const accumulating = desired <= 0 && gain >= accumGainFloor && flow10 >= cfg.accumMinFlow10Sol && trade.spentSol < goal;
-          if (accumulating) desired = goal - trade.spentSol;
+          if (trade.addRung === 0) {
+            if (gain >= firstBar) desired = cfg.confirm1Sol;
+          } else if (gain >= cfg.confirm2Gain) {
+            desired = cfg.confirm2Sol;
+          }
+          if (desired <= 0) {
+            const gainFloor = trade.tier2 ? cfg.tier2ConfirmGain : cfg.accumMinGain;
+            const stillHealthy = gain >= gainFloor && recentFlow >= cfg.accumMinFlow10Sol && trade.spentSol < goal;
+            if (stillHealthy) desired = goal - trade.spentSol;
+          }
           if (desired <= 0) continue;
 
-          const capSol = Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL;
-          const amount = Math.min(capSol * 0.97, desired * scale, goal - trade.spentSol, cfg.maxExposureSol - exposure, freeSol - txFeeSol);
-          if (amount < cfg.minBuySol) continue;
+          // The ask is the full remaining distance, clipped by
+          // the harness batch cap, the governor scale, the
+          // goal itself, total exposure, and free cash.
+          const batchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL;
+          const buySol = Math.min(batchCapSol * 0.97, desired * scale, goal - trade.spentSol, cfg.maxExposureSol - exposure, freeSol - txFeeSol);
+          if (buySol < cfg.minBuySol) continue;
           orders.push({
             side: 'buy', mint,
-            quote_lamports: BigInt(Math.floor(amount * LAMPORTS_PER_SOL)),
+            quote_lamports: BigInt(Math.floor(buySol * LAMPORTS_PER_SOL)),
             max_slippage_bps: cfg.topUpSlippageBps,
           });
-          freeSol -= amount + txFeeSol;
-          exposure += amount;
-          trade.spentSol += amount;
+          freeSol -= buySol + txFeeSol;
+          exposure += buySol;
+          trade.spentSol += buySol;
           trade.addRung += 1;
         }
       }
